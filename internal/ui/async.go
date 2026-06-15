@@ -28,6 +28,13 @@ type spellResultMsg struct {
 // configTickMsg fires periodically to poll the config file for changes.
 type configTickMsg struct{}
 
+// highlightMsg delivers syntax-highlight spans computed off the UI thread,
+// tagged with the doc version they were computed against.
+type highlightMsg struct {
+	version int
+	spans   [][]styledSpan
+}
+
 // --- lifecycle -------------------------------------------------------------
 
 // Init implements tea.Model. It kicks off dictionary loading (if spell checking
@@ -109,9 +116,10 @@ func (m *Model) applyConfig(cfg config.Config) tea.Cmd {
 	m.lineNumbers = cfg.Editor.LineNumbers
 	m.tabWidth = cfg.Editor.TabWidth
 	m.ed.SetTabStops(cfg.Editor.TabWidth, cfg.Editor.ExpandTabs)
-	// Rebuild the highlighter so a changed theme (Chroma style) takes effect.
+	// Rebuild the highlighter so a changed theme (Chroma style) takes effect,
+	// and recompute colors once (a config reload is rare enough to do inline).
 	m.hl = newHighlighter(m.ed.Name(), cfg.Theme.Name, m.theme)
-	m.synStale = true
+	m.rehighlight()
 
 	switch {
 	case cfg.Features.SpellCheck && m.checker == nil:

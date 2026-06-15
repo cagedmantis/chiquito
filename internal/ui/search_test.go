@@ -125,20 +125,20 @@ func TestReplaceCancel(t *testing.T) {
 	}
 }
 
-func TestSyntaxEnterStatesThreadAcrossLines(t *testing.T) {
-	// A Go block comment spans lines 1–2; the cache must carry the state.
+func TestSyntaxHighlightAcrossLines(t *testing.T) {
+	// A Go block comment spans lines 1–2; the whole-document highlighter colors
+	// every line. Spans are computed synchronously on construction (rehighlight).
 	src := "package main\n/* block\ncomment */\nvar x = 1"
 	m := New(editor.New([]byte(src), "main.go"), config.Default())
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 10})
 	m = updated.(*Model)
-	_ = m.View() // triggers ensureSyntax
+	_ = m.View()
 
-	// Chroma should produce one span list per line, covering all 4 lines.
-	if got := len(m.hl.lineSpans); got < 4 {
+	if got := len(m.lineSpans); got < 4 {
 		t.Fatalf("lineSpans = %d, want >= 4", got)
 	}
 	// The comment block (lines 1–2) should be highlighted (non-empty spans).
-	if len(m.hl.spansFor(1)) == 0 {
+	if len(m.spansFor(1)) == 0 {
 		t.Error("expected highlighted spans on the comment line")
 	}
 	if m.langName() != "go" {
@@ -153,9 +153,52 @@ func TestSyntaxDisabledNoSpans(t *testing.T) {
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 10})
 	m = updated.(*Model)
 	_ = m.View()
-	if len(m.hl.lineSpans) != 0 {
-		t.Errorf("no spans expected when highlighting disabled, got %d", len(m.hl.lineSpans))
+	if len(m.lineSpans) != 0 {
+		t.Errorf("no spans expected when highlighting disabled, got %d", len(m.lineSpans))
 	}
+}
+
+func TestSyntaxHighlightAsyncOnEdit(t *testing.T) {
+	m := New(editor.New([]byte("package main\n"), "main.go"), config.Default())
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 10})
+	m = updated.(*Model)
+
+	// Typing schedules an async re-highlight (a command), not a sync recompute.
+	m, cmd := send(m, runes("x"))
+	if cmd == nil {
+		t.Fatal("edit should return a command (async highlight/spell)")
+	}
+	// Drive the emitted commands until a highlightMsg lands, then apply it.
+	applied := false
+	for _, msg := range drain(cmd) {
+		if hm, ok := msg.(highlightMsg); ok {
+			updated, _ = m.Update(hm)
+			m = updated.(*Model)
+			applied = true
+		}
+	}
+	if !applied {
+		t.Fatal("expected an async highlightMsg from the edit")
+	}
+	if len(m.lineSpans) == 0 {
+		t.Error("expected highlight spans after async recompute")
+	}
+}
+
+// drain runs a (possibly batched) command and returns the messages it produces.
+func drain(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, c := range batch {
+			out = append(out, drain(c)...)
+		}
+		return out
+	}
+	return []tea.Msg{msg}
 }
 
 func TestViewWithGoFileDoesNotPanic(t *testing.T) {

@@ -22,12 +22,12 @@ func TestHighlighterChromaLanguages(t *testing.T) {
 		if h.name != c.lang {
 			t.Errorf("%s: name = %q, want %q", c.file, h.name, c.lang)
 		}
-		h.highlight(c.src)
-		if len(h.lineSpans) == 0 {
+		lineSpans := h.compute(c.src)
+		if len(lineSpans) == 0 {
 			t.Errorf("%s: produced no line spans", c.file)
 		}
 		// Spans must stay within each line and be ordered.
-		for li, spans := range h.lineSpans {
+		for li, spans := range lineSpans {
 			prev := 0
 			for _, sp := range spans {
 				if sp.start < prev || sp.end < sp.start {
@@ -49,8 +49,8 @@ func TestHighlighterUnknownFallsBackToBuiltin(t *testing.T) {
 	if h.name != "plain" {
 		t.Errorf("name = %q, want plain", h.name)
 	}
-	h.highlight("just some text\nwith two lines\n")
-	if len(h.lineSpans) == 0 {
+	lineSpans := h.compute("just some text\nwith two lines\n")
+	if len(lineSpans) == 0 {
 		t.Error("builtin highlighter should still produce per-line entries")
 	}
 }

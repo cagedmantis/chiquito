@@ -24,18 +24,20 @@ type styledSpan struct {
 	style      lipgloss.Style
 }
 
-// highlighter produces per-line styled spans for the document. It uses Chroma
+// highlighter produces per-line styled spans for a document. It uses Chroma
 // (≈250 languages, themed colors) when a lexer matches the file name, and falls
-// back to chiquito's builtin tokenizer otherwise. Either way it exposes the same
-// lineSpans the renderer consumes.
+// back to chiquito's builtin tokenizer otherwise.
+//
+// After construction a highlighter is immutable, so compute is safe to call from
+// a background goroutine (the UI highlights asynchronously to keep typing
+// responsive — whole-document tokenization is too slow to run on every
+// keystroke on the UI thread).
 type highlighter struct {
-	name      string
-	lineSpans [][]styledSpan
+	name string
 
 	// Chroma path.
 	lexer chroma.Lexer
 	style *chroma.Style
-	cache map[chroma.TokenType]lipgloss.Style
 
 	// Builtin fallback path.
 	builtin syntax.Language
@@ -43,7 +45,7 @@ type highlighter struct {
 }
 
 func newHighlighter(filename, themeName string, th theme) *highlighter {
-	h := &highlighter{theme: th, cache: make(map[chroma.TokenType]lipgloss.Style)}
+	h := &highlighter{theme: th}
 	if lx := lexers.Match(filepath.Base(filename)); lx != nil {
 		h.lexer = chroma.Coalesce(lx)
 		h.style = chromaStyle(themeName)
@@ -66,26 +68,36 @@ func chromaStyle(name string) *chroma.Style {
 	return s
 }
 
-// highlight (re)computes lineSpans for the whole document.
-func (h *highlighter) highlight(text string) {
+// compute returns per-line styled spans for the whole document. It allocates a
+// fresh result and a fresh style cache, mutating no shared state, so it is safe
+// to call from a goroutine.
+func (h *highlighter) compute(text string) [][]styledSpan {
 	if h.lexer != nil {
-		h.highlightChroma(text)
-		return
+		return h.computeChroma(text)
 	}
-	h.highlightBuiltin(text)
+	return h.computeBuiltin(text)
 }
 
-func (h *highlighter) highlightChroma(text string) {
-	h.lineSpans = h.lineSpans[:0]
+func (h *highlighter) computeChroma(text string) [][]styledSpan {
 	it, err := h.lexer.Tokenise(nil, text)
 	if err != nil {
-		return
+		return nil
+	}
+	cache := make(map[chroma.TokenType]lipgloss.Style)
+	styleFor := func(tt chroma.TokenType) lipgloss.Style {
+		if s, ok := cache[tt]; ok {
+			return s
+		}
+		s := h.styleFromEntry(h.style.Get(tt))
+		cache[tt] = s
+		return s
 	}
 
+	var lines [][]styledSpan
 	var cur []styledSpan
 	col := 0
 	for _, tok := range it.Tokens() {
-		st := h.chromaStyleFor(tok.Type)
+		st := styleFor(tok.Type)
 		val := tok.Value
 		for {
 			nl := strings.IndexByte(val, '\n')
@@ -101,20 +113,16 @@ func (h *highlighter) highlightChroma(text string) {
 			if nl < 0 {
 				break
 			}
-			h.lineSpans = append(h.lineSpans, cur)
+			lines = append(lines, cur)
 			cur = nil
 			col = 0
 			val = val[nl+1:]
 		}
 	}
-	h.lineSpans = append(h.lineSpans, cur)
+	return append(lines, cur)
 }
 
-func (h *highlighter) chromaStyleFor(tt chroma.TokenType) lipgloss.Style {
-	if s, ok := h.cache[tt]; ok {
-		return s
-	}
-	e := h.style.Get(tt)
+func (h *highlighter) styleFromEntry(e chroma.StyleEntry) lipgloss.Style {
 	st := lipgloss.NewStyle()
 	if e.Colour.IsSet() {
 		st = st.Foreground(lipgloss.Color(e.Colour.String()))
@@ -128,12 +136,11 @@ func (h *highlighter) chromaStyleFor(tt chroma.TokenType) lipgloss.Style {
 	if e.Underline == chroma.Yes {
 		st = st.Underline(true)
 	}
-	h.cache[tt] = st
 	return st
 }
 
-func (h *highlighter) highlightBuiltin(text string) {
-	h.lineSpans = h.lineSpans[:0]
+func (h *highlighter) computeBuiltin(text string) [][]styledSpan {
+	var lines [][]styledSpan
 	st := syntax.StateDefault
 	for _, line := range strings.Split(text, "\n") {
 		toks, next := h.builtin.TokenizeLine(line, st)
@@ -142,14 +149,12 @@ func (h *highlighter) highlightBuiltin(text string) {
 		for _, tk := range toks {
 			spans = append(spans, styledSpan{start: tk.Start, end: tk.End, style: h.theme.style(tk.Type)})
 		}
-		h.lineSpans = append(h.lineSpans, spans)
+		lines = append(lines, spans)
 	}
+	return lines
 }
 
-// spansFor returns the styled spans for a line, or nil if out of range.
-func (h *highlighter) spansFor(line int) []styledSpan {
-	if line < 0 || line >= len(h.lineSpans) {
-		return nil
-	}
-	return h.lineSpans[line]
+// chromaStyleFor is retained for tests asserting theme colors flow through.
+func (h *highlighter) chromaStyleFor(tt chroma.TokenType) lipgloss.Style {
+	return h.styleFromEntry(h.style.Get(tt))
 }

@@ -31,7 +31,6 @@ func (m *Model) View() string {
 	if m.quitting {
 		return ""
 	}
-	m.ensureSyntax()
 
 	var b strings.Builder
 	top := m.ed.Top()
@@ -68,27 +67,14 @@ func (m *Model) View() string {
 	return b.String()
 }
 
-// ensureSyntax re-tokenizes the whole document into per-line styled spans when
-// it has changed. This is O(document) but happens at most once per edit, not per
-// frame; the visible rows just read the cached spans.
-func (m *Model) ensureSyntax() {
-	if !m.cfg.Features.SyntaxHighlighting || m.hl == nil {
-		return
-	}
-	if !m.synStale {
-		return
-	}
-	m.hl.highlight(m.ed.Text())
-	m.synStale = false
-}
-
-// lineStyles builds a per-rune style slice for a line: syntax token colors,
-// overlaid with spell and search highlights.
+// lineStyles builds a per-rune style slice for a line: syntax token colors
+// (from the asynchronously-computed cache), overlaid with spell and search
+// highlights.
 func (m *Model) lineStyles(lineIdx int, runes []rune) []lipgloss.Style {
 	styles := make([]lipgloss.Style, len(runes))
 
-	if m.cfg.Features.SyntaxHighlighting && m.hl != nil {
-		for _, sp := range m.hl.spansFor(lineIdx) {
+	if m.cfg.Features.SyntaxHighlighting {
+		for _, sp := range m.spansFor(lineIdx) {
 			for i := sp.start; i < sp.end && i < len(styles); i++ {
 				styles[i] = sp.style
 			}

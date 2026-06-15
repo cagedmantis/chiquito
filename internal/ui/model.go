@@ -64,10 +64,16 @@ type Model struct {
 	matchIdx      int
 	searchOrigin  int
 
-	// syntax highlighting state
-	hl       *highlighter
-	theme    theme
-	synStale bool
+	// syntax highlighting state. Highlighting runs off the UI thread: lineSpans
+	// holds the most recent result, highlightVersion the docVersion it was
+	// computed for. highlightInFlight/highlightDirty bound it to one running
+	// compute, re-kicking if the document changed while it ran.
+	hl                *highlighter
+	theme             theme
+	lineSpans         [][]styledSpan
+	highlightVersion  int
+	highlightInFlight bool
+	highlightDirty    bool
 
 	// spell checking state
 	checker    spell.Dictionary
@@ -86,7 +92,7 @@ func New(ed *editor.Editor, cfg config.Config) *Model {
 	ed.SetTabStops(cfg.Editor.TabWidth, cfg.Editor.ExpandTabs)
 	mt, _ := config.ModTime()
 	th := themeByName(cfg.Theme.Name)
-	return &Model{
+	m := &Model{
 		ed:          ed,
 		km:          newKeymap(cfg),
 		cfg:         cfg,
@@ -96,8 +102,44 @@ func New(ed *editor.Editor, cfg config.Config) *Model {
 		height:      24,
 		theme:       th,
 		hl:          newHighlighter(ed.Name(), cfg.Theme.Name, th),
-		synStale:    true,
 		configMod:   mt,
+	}
+	m.rehighlight() // initial colors are computed synchronously (one-time)
+	return m
+}
+
+// rehighlight recomputes the highlight spans synchronously and marks them
+// current. Used for one-time events (open, save-as rename, config/theme change)
+// where a brief compute is acceptable; edits use the async path (onEdit).
+func (m *Model) rehighlight() {
+	if m.cfg.Features.SyntaxHighlighting && m.hl != nil {
+		m.lineSpans = m.hl.compute(m.ed.Text())
+	} else {
+		m.lineSpans = nil
+	}
+	m.highlightVersion = m.docVersion
+	m.highlightDirty = false
+}
+
+// spansFor returns the cached styled spans for a line, or nil if out of range.
+func (m *Model) spansFor(line int) []styledSpan {
+	if line < 0 || line >= len(m.lineSpans) {
+		return nil
+	}
+	return m.lineSpans[line]
+}
+
+// maybeStartHighlight kicks off an asynchronous re-highlight unless one is
+// already running (in which case highlightDirty makes it re-run on completion).
+func (m *Model) maybeStartHighlight() tea.Cmd {
+	if !m.cfg.Features.SyntaxHighlighting || m.hl == nil || m.highlightInFlight {
+		return nil
+	}
+	m.highlightInFlight = true
+	m.highlightDirty = false
+	v, text, hl := m.docVersion, m.ed.Text(), m.hl
+	return func() tea.Msg {
+		return highlightMsg{version: v, spans: hl.compute(text)}
 	}
 }
 
@@ -138,6 +180,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.spellSpans = msg.spans
 		}
 		return m, nil
+	case highlightMsg:
+		m.highlightInFlight = false
+		// Apply the newest result; the renderer tolerates spans that lag the doc
+		// by a few keystrokes between completions.
+		if msg.version >= m.highlightVersion {
+			m.lineSpans = msg.spans
+			m.highlightVersion = msg.version
+		}
+		if m.highlightDirty {
+			return m, m.maybeStartHighlight() // document changed while computing
+		}
+		return m, nil
 	case configTickMsg:
 		return m, m.maybeReloadConfig()
 	}
@@ -149,13 +203,13 @@ func (m *Model) applyLayout() {
 	m.syncHScroll()
 }
 
-// onEdit records a document change: it invalidates syntax state, bumps the doc
-// version (so in-flight async results are discarded), and returns a debounced
-// spell-check command.
+// onEdit records a document change: it bumps the doc version (so in-flight
+// async results can be matched/discarded) and returns commands to re-highlight
+// and spell-check off the UI thread.
 func (m *Model) onEdit() tea.Cmd {
-	m.synStale = true
 	m.docVersion++
-	return m.scheduleSpell()
+	m.highlightDirty = true
+	return tea.Batch(m.maybeStartHighlight(), m.scheduleSpell())
 }
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

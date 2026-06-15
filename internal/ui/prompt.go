@@ -167,8 +167,9 @@ func (m *Model) loadFile(path string) tea.Cmd {
 	m.ed.SetTabStops(m.cfg.Editor.TabWidth, m.cfg.Editor.ExpandTabs)
 	m.hl = newHighlighter(path, m.cfg.Theme.Name, m.theme)
 	m.resetDocState()
+	m.rehighlight() // colorize the freshly opened file immediately
 	m.status = fmt.Sprintf("Opened %s", path)
-	return m.onEdit()
+	return m.scheduleSpell()
 }
 
 // doSaveAs binds the buffer to a new path and writes it.
@@ -181,7 +182,7 @@ func (m *Model) doSaveAs(path string) (tea.Model, tea.Cmd) {
 	}
 	m.ed.SetName(path)
 	m.hl = newHighlighter(path, m.cfg.Theme.Name, m.theme)
-	m.synStale = true
+	m.rehighlight() // language may have changed with the new extension
 	if err := fileio.WriteAtomic(path, m.ed.Bytes()); err != nil {
 		m.status = "Save failed: " + err.Error()
 		return m, nil
@@ -192,8 +193,9 @@ func (m *Model) doSaveAs(path string) (tea.Model, tea.Cmd) {
 }
 
 // resetDocState clears per-document derived state after the buffer is replaced.
+// The doc-version bump means any highlight/spell results still in flight for the
+// previous document will be discarded when they arrive.
 func (m *Model) resetDocState() {
-	m.synStale = true
 	m.spellSpans = nil
 	m.matches = nil
 	m.hscroll = 0
